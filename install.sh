@@ -2,10 +2,97 @@
 # ═══════════════════════════════════════════════════════════════
 # DeCloud — Installer
 # Works on: Linux (systemd), macOS (launchd), WSL
-# One command: curl -sSL <repo>/install.sh | bash
-# Or: ./install.sh
+# From a git clone: ./install.sh
+# Piping this file to bash does not install DeCloud. The script installs the
+# checkout that contains it (APP_DIR comes from BASH_SOURCE) and does not clone.
 # ═══════════════════════════════════════════════════════════════
 set -e
+set -o pipefail
+
+# True when $1 is a major.minor version >= 3.10.
+# [[ "$ver" < "3.10" ]] is lexicographic (shellcheck SC2072): 3.2–3.9 compare
+# as greater than 3.10, and a future 10.x compares as less.
+python_meets_minimum() {
+    local ver="$1" major minor
+    case "$ver" in
+        ''|*[!0-9.]*) return 1 ;;
+    esac
+    major=${ver%%.*}
+    if [ "$ver" = "$major" ]; then
+        minor=0
+    else
+        minor=${ver#*.}
+        minor=${minor%%.*}
+    fi
+    if [ -z "$major" ] || [ -z "$minor" ]; then
+        return 1
+    fi
+    case "$major$minor" in
+        *[!0-9]*) return 1 ;;
+    esac
+    if [ "$((10#$major))" -gt 3 ]; then
+        return 0
+    fi
+    [ "$((10#$major))" -eq 3 ] && [ "$((10#$minor))" -ge 10 ]
+}
+
+# sha256 of a file, or empty if it cannot be hashed. PYBIN is set by the caller.
+file_sha256() {
+    "$PYBIN" -c 'import hashlib,sys
+h = hashlib.sha256()
+with open(sys.argv[1], "rb") as fh:
+    for chunk in iter(lambda: fh.read(1 << 20), b""):
+        h.update(chunk)
+print(h.hexdigest())' "$1" 2>/dev/null || true
+}
+
+# Kill a pid only when it is this checkout's app.
+# Returns 0 when a matching process was signaled.
+kill_checkout_pid() {
+    local candidate="$1" cmdline cwd=""
+    case "$candidate" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ -r "/proc/${candidate}/cmdline" ] || return 1
+    cmdline=$(tr '\0' ' ' < "/proc/${candidate}/cmdline" 2>/dev/null || true)
+    cwd=$(readlink -f "/proc/${candidate}/cwd" 2>/dev/null || true)
+    # Full path (install.sh nohup), this checkout's venv interpreter, or
+    # `python app.py` whose working directory is the checkout (decloud's
+    # supervisor). Never a bare "python.*app.py" match.
+    case "$cmdline" in
+        *"${APP_DIR}/app.py"*|*"${APP_DIR}/.venv/bin/python"*app.py*)
+            ;;
+        *python*app.py*)
+            [ "$cwd" = "$(readlink -f "$APP_DIR" 2>/dev/null || echo "$APP_DIR")" ] || return 1
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    kill "$candidate" 2>/dev/null || return 1
+    return 0
+}
+
+# Stop a previous WSL nohup of this checkout. Never match every "python app.py".
+stop_checkout_app() {
+    local pid proc killed=0
+    if [ -f "$APP_DIR/decloud.pid" ]; then
+        pid=$(tr -cd '0-9' < "$APP_DIR/decloud.pid")
+        if kill_checkout_pid "$pid"; then
+            killed=1
+        fi
+        rm -f "$APP_DIR/decloud.pid"
+    fi
+    for proc in /proc/[0-9]*; do
+        [ -e "$proc/cmdline" ] || continue
+        if kill_checkout_pid "${proc#/proc/}"; then
+            killed=1
+        fi
+    done
+    if [ "$killed" -eq 1 ]; then
+        sleep 0.5
+    fi
+}
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVICE_NAME="decloud"
@@ -26,6 +113,12 @@ esac
 if [ "$#" -gt 1 ]; then
     echo "Usage: ./install.sh [--host|--node]" >&2
     exit 2
+fi
+if [ "$(id -u)" -eq 0 ]; then
+    echo "Refusing to run as root." >&2
+    echo "install.sh uses sudo only for the steps that need it (packages, linger)." >&2
+    echo "Run it as the user who will own DeCloud: ./install.sh" >&2
+    exit 1
 fi
 if [ -z "$INSTALL_MODE" ] && [ -t 0 ]; then
     echo "Install DeCloud on this computer as:"
@@ -50,6 +143,11 @@ if [ "$INSTALL_MODE" = node ]; then
     fi
     if ! command -v python3 >/dev/null || ! command -v systemctl >/dev/null; then
         echo "Install Python 3 with venv support and systemd before setting up a node." >&2
+        exit 1
+    fi
+    NODE_PYVER=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+    if ! python_meets_minimum "$NODE_PYVER"; then
+        echo "Python 3.10+ required. You have $NODE_PYVER" >&2
         exit 1
     fi
     echo "Setting up the private Tailscale Lab node. This reports device statistics; it does not yet run jobs for the host."
@@ -103,16 +201,55 @@ fi
 PYVER=$($PYBIN -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
 echo "✓ Python $PYVER found"
 
-if [[ "$PYVER" < "3.10" ]]; then
+if ! python_meets_minimum "$PYVER"; then
     echo "✗ Python 3.10+ required. You have $PYVER"
     exit 1
 fi
 
 # ─── Install uv (fast Python package manager) ───────────────────
-if ! command -v uv &>/dev/null; then
-    echo "→ Installing uv (fast Python package manager)..."
-    curl -LsSf https://astral.sh/uv/install.sh | sh
+# Prefer a uv that is already installed (including pipx / the official
+# installer's ~/.local/bin and the pre-0.5 ~/.cargo/bin location).
+# Otherwise install the pinned release. The standalone install.sh embeds
+# per-arch sha256 sums for the uv binary (uv >= 0.11). To bump the pin,
+# download https://astral.sh/uv/<version>/install.sh and update both values.
+UV_VERSION=0.13.13
+UV_INSTALLER_SHA256=6a1d7a83617dc91eaf8a991bc49a9995582d729805fb49eccc4706e9066c0f4d
+if ! command -v uv >/dev/null 2>&1; then
+    if [ -x "$HOME/.local/bin/uv" ]; then
+        export PATH="$HOME/.local/bin:$PATH"
+    elif [ -x "$HOME/.cargo/bin/uv" ]; then
+        export PATH="$HOME/.cargo/bin:$PATH"
+    fi
+fi
+if ! command -v uv >/dev/null 2>&1 && command -v pipx >/dev/null 2>&1; then
+    echo "→ Installing uv ${UV_VERSION} with pipx..."
+    if ! pipx install "uv==${UV_VERSION}"; then
+        echo "  (pipx install failed — trying the pinned uv installer)"
+    fi
     export PATH="$HOME/.local/bin:$PATH"
+fi
+if ! command -v uv >/dev/null 2>&1; then
+    echo "→ Installing uv ${UV_VERSION}..."
+    uv_installer=$(mktemp)
+    if ! curl --fail --silent --show-error --location \
+        --proto '=https' --proto-redir '=https' --tlsv1.2 \
+        "https://astral.sh/uv/${UV_VERSION}/install.sh" -o "$uv_installer"; then
+        rm -f "$uv_installer"
+        echo "✗ Could not download the uv installer." >&2
+        exit 1
+    fi
+    if [ "$(file_sha256 "$uv_installer")" != "$UV_INSTALLER_SHA256" ]; then
+        rm -f "$uv_installer"
+        echo "✗ uv installer checksum did not match. Refusing to run it." >&2
+        exit 1
+    fi
+    sh "$uv_installer"
+    rm -f "$uv_installer"
+    export PATH="$HOME/.local/bin:$PATH"
+fi
+if ! command -v uv >/dev/null 2>&1; then
+    echo "✗ uv is required but was not installed." >&2
+    exit 1
 fi
 echo "✓ uv ready"
 
@@ -157,20 +294,21 @@ else
 fi
 
 # ─── Tunnel client (for secure HTTPS access from phone) ──────────
-# Tailscale Serve restricts access to devices on the owner's tailnet.
-TUNNEL_TOOL=""
-
+# `decloud start` only turns on private Tailscale Serve. cloudflared is a
+# manual alternative: having the binary does not mean a tunnel is ready.
 if command -v tailscale &>/dev/null; then
-    TUNNEL_TOOL="tailscale"
     echo "✓ Tunnel client ready (private Tailscale Serve)"
 elif command -v cloudflared &>/dev/null; then
-    TUNNEL_TOOL="cloudflared"
-    echo "✓ Tunnel client ready (cloudflared — your own Cloudflare account)"
+    echo "⚠ cloudflared is installed, but this installer does not start it."
+    echo "  Remote access is set up only for private Tailscale Serve."
+    echo "  Install Tailscale: curl -fsSL https://tailscale.com/install.sh | sh"
+    echo "  Then: sudo tailscale up"
+    echo "  (To use Cloudflare instead, configure cloudflared yourself.)"
 else
-    echo "⚠ No tunnel client available."
+    echo "⚠ Tailscale is not installed, so remote access stays local for now."
     echo "  Install Tailscale: curl -fsSL https://tailscale.com/install.sh | sh"
     echo "  Then: sudo tailscale up  (login to your account)"
-    echo "  (Alternative: install cloudflared from developers.cloudflare.com)"
+    echo "  (cloudflared is a manual alternative; this installer will not start it.)"
 fi
 
 # ─── Create venv + install deps ─────────────────────────────────
@@ -221,31 +359,72 @@ fi
 chmod 600 .env 2>/dev/null || true
 
 # ─── Piper TTS voices (downloaded so speech works out of the box) ──
-PIPER_DIR=$(grep '^DECLOUD_PIPER_DIR=' .env 2>/dev/null | cut -d= -f2- | sed 's/^"//;s/"$//')
+# `|| true`: a missing key is normal. pipefail would otherwise abort on grep's 1.
+PIPER_DIR=$(grep '^DECLOUD_PIPER_DIR=' .env 2>/dev/null | cut -d= -f2- | sed 's/^"//;s/"$//' || true)
 if [ -z "$PIPER_DIR" ]; then
     PIPER_DIR="$HOME/.local/share/piper"
 fi
 PIPER_DIR="${PIPER_DIR/#\~/$HOME}"  # expand a leading ~ (no eval: the value comes from .env)
 mkdir -p "$PIPER_DIR"
-_fetch_voice() {
-    local name="$1" quality="$2"
-    local base="https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/${name}/${quality}/en_US-${name}-${quality}"
-    if [ ! -f "$PIPER_DIR/en_US-${name}-${quality}.onnx" ]; then
-        echo "→ Downloading Piper voice ${name} (${quality})…"
-        curl -sSL "${base}.onnx" -o "$PIPER_DIR/en_US-${name}-${quality}.onnx" \
-            || echo "  (voice ${name} download failed — speech will use browser TTS)"
+# rhasspy/piper-voices @ a6a610ca (2026-12-05). onnx hashes are that commit's
+# Git LFS oids; json hashes are sha256 of the config files. Download to a temp
+# file and publish only after the checksum matches, so an error page is never
+# left behind as a model (a later run would otherwise skip it).
+PIPER_VOICES_REV=a6a610ca99eea18a5730d7db5b46ad129b80d5ac
+_fetch_checked() {
+    local url="$1" dest="$2" sha="$3" tmp got
+    if [ -f "$dest" ]; then
+        got=$(file_sha256 "$dest")
+        if [ "$got" = "$sha" ]; then
+            return 0
+        fi
+        rm -f "$dest"
     fi
-    if [ ! -f "$PIPER_DIR/en_US-${name}-${quality}.onnx.json" ]; then
-        curl -sSL "${base}.onnx.json" -o "$PIPER_DIR/en_US-${name}-${quality}.onnx.json" 2>/dev/null || true
+    tmp=$(mktemp)
+    if ! curl --fail --silent --show-error --location \
+        --proto '=https' --proto-redir '=https' --tlsv1.2 \
+        --retry 3 --retry-delay 1 \
+        "$url" -o "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    got=$(file_sha256 "$tmp")
+    if [ "$got" != "$sha" ]; then
+        rm -f "$tmp"
+        echo "  (checksum mismatch for $(basename "$dest"); not saving it)" >&2
+        return 1
+    fi
+    mv "$tmp" "$dest"
+}
+_fetch_voice() {
+    local name="$1" quality="$2" onnx_sha="$3" json_sha="$4"
+    local stem base
+    stem="en_US-${name}-${quality}"
+    base="https://huggingface.co/rhasspy/piper-voices/resolve/${PIPER_VOICES_REV}/en/en_US/${name}/${quality}/${stem}"
+    if [ "$(file_sha256 "$PIPER_DIR/${stem}.onnx")" != "$onnx_sha" ] \
+        || [ "$(file_sha256 "$PIPER_DIR/${stem}.onnx.json")" != "$json_sha" ]; then
+        echo "→ Downloading Piper voice ${name} (${quality})…"
+    fi
+    if ! _fetch_checked "${base}.onnx" "$PIPER_DIR/${stem}.onnx" "$onnx_sha"; then
+        echo "  (voice ${name} ${quality} download failed — speech will use browser TTS)"
+    fi
+    if ! _fetch_checked "${base}.onnx.json" "$PIPER_DIR/${stem}.onnx.json" "$json_sha"; then
+        echo "  (voice ${name} ${quality} config download failed)"
     fi
 }
-_fetch_voice "lessac" "high"
-_fetch_voice "lessac" "medium"
-_fetch_voice "kathleen" "low"
+_fetch_voice "lessac" "high" \
+    "4cabf7c3a638017137f34a1516522032d4fe3f38228a843cc9b764ddcbcd9e09" \
+    "db42b97d9859f257bc1561b8ed980e7fb2398402050a74ddd6cbec931a92412f"
+_fetch_voice "lessac" "medium" \
+    "5efe09e69902187827af646e1a6e9d269dee769f9877d17b16b1b46eeaaf019f" \
+    "efe19c417bed055f2d69908248c6ba650fa135bc868b0e6abb3da181dab690a0"
+_fetch_voice "kathleen" "low" \
+    "87adf17f5326bc0782282147a8b9788406236245f0f9b0e68dacb651bc1de8b6" \
+    "39ebab88416edce0f63781754651788620cb97b9bb73ddf3c01f28e29a648feb"
 
-# ─── SSL certs not needed — tunnel handles HTTPS ────────────────
-# The app runs HTTP on localhost only (not exposed). The cloudflared
-# tunnel provides trusted HTTPS externally. No local certs needed.
+# ─── SSL certs not needed — Tailscale Serve handles HTTPS ────────
+# The app runs HTTP on localhost only. `decloud start` enables private
+# Tailscale Serve. This installer does not start cloudflared.
 
 # ─── Service setup (platform-specific) ──────────────────────────
 echo ""
@@ -289,15 +468,15 @@ PLISTEOF
 
 elif [ "$OS_TYPE" = "wsl" ]; then
     echo "→ Setting up WSL background service..."
-    pkill -f "python.*app.py" 2>/dev/null || true
+    stop_checkout_app
     nohup "$APP_DIR/.venv/bin/python" "$APP_DIR/app.py" > "$APP_DIR/decloud.log" 2>&1 &
-    echo $! > "$APP_DIR/decloud.pid"
+    echo "$!" > "$APP_DIR/decloud.pid"
     echo "✓ DeCloud started (PID: $(cat "$APP_DIR/decloud.pid"))"
 
 else
     # Linux: systemd user service
     echo "→ Setting up systemd user service..."
-    sudo loginctl enable-linger $(whoami) 2>/dev/null || true
+    sudo loginctl enable-linger "$(whoami)" 2>/dev/null || true
 
     SERVICE_DIR="$HOME/.config/systemd/user"
     mkdir -p "$SERVICE_DIR"
