@@ -32,6 +32,19 @@ jobs:
           bad=$(git ls-files '*.py' | xargs python -m pyflakes | grep "undefined name" || true)
           if [ -n "$bad" ]; then echo "$bad"; exit 1; fi
 
+      # Distro shellcheck (no extra action to pin). Covers the installer,
+      # uninstaller, and the decloud wrapper.
+      - name: shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          shellcheck install.sh uninstall.sh decloud tests/test_python_version.sh
+
+      - name: Installer syntax and version compare
+        run: |
+          bash -n install.sh uninstall.sh decloud
+          bash tests/test_python_version.sh
+
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

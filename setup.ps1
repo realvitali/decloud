@@ -14,6 +14,18 @@ Write-Host "==============================================" -ForegroundColor Cya
 Write-Host "   DeCloud - Windows Installer" -ForegroundColor Cyan
 Write-Host "==============================================" -ForegroundColor Cyan
 
+# Same rule as install.sh: this script registers a per-user logon task and
+# writes .env as the current user. An elevated token would pin that to the
+# Administrator account instead of the person who will use DeCloud.
+$currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$currentPrincipal = New-Object Security.Principal.WindowsPrincipal($currentIdentity)
+if ($currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Host "X Refusing to run as Administrator." -ForegroundColor Red
+    Write-Host "  setup.ps1 uses your account for the logon task. Run it unelevated,"
+    Write-Host "  as the user who will own DeCloud."
+    exit 1
+}
+
 # ─── 1. Locate Python ─────────────────────────────────────────
 $Python = $null
 foreach ($candidate in @('py', 'python', 'python3')) {
