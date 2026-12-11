@@ -10,6 +10,52 @@ set -e
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVICE_NAME="decloud"
 
+# Kill a pid only when it is this checkout's app.
+# Same scope as install.sh — never pkill every "python app.py" on the machine.
+kill_checkout_pid() {
+    local candidate="$1" cmdline cwd=""
+    case "$candidate" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ -r "/proc/${candidate}/cmdline" ] || return 1
+    cmdline=$(tr '\0' ' ' < "/proc/${candidate}/cmdline" 2>/dev/null || true)
+    cwd=$(readlink -f "/proc/${candidate}/cwd" 2>/dev/null || true)
+    case "$cmdline" in
+        *"${APP_DIR}/app.py"*|*"${APP_DIR}/.venv/bin/python"*app.py*)
+            ;;
+        *python*app.py*)
+            [ "$cwd" = "$(readlink -f "$APP_DIR" 2>/dev/null || echo "$APP_DIR")" ] || return 1
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    kill "$candidate" 2>/dev/null || return 1
+    return 0
+}
+
+stop_checkout_app() {
+    local pid proc stopped=0
+    if [ -f "$APP_DIR/decloud.pid" ]; then
+        pid=$(tr -cd '0-9' < "$APP_DIR/decloud.pid")
+        if kill_checkout_pid "$pid"; then
+            stopped=1
+        fi
+        rm -f "$APP_DIR/decloud.pid"
+    fi
+    for proc in /proc/[0-9]*; do
+        [ -e "$proc/cmdline" ] || continue
+        if kill_checkout_pid "${proc#/proc/}"; then
+            stopped=1
+        fi
+    done
+    if [ "$stopped" -eq 1 ]; then
+        echo "✓ Process stopped"
+    else
+        echo "• No DeCloud process found (skip)"
+    fi
+}
+
 # Detect OS
 OS_TYPE="linux"
 if [[ "$(uname)" == "Darwin" ]]; then
@@ -41,14 +87,8 @@ if [ "$OS_TYPE" = "macos" ]; then
     fi
 
 elif [ "$OS_TYPE" = "wsl" ]; then
-    if [ -f "$APP_DIR/decloud.pid" ]; then
-        echo "→ Stopping WSL background process..."
-        kill "$(cat "$APP_DIR/decloud.pid")" 2>/dev/null || true
-        rm -f "$APP_DIR/decloud.pid"
-        echo "✓ Process stopped"
-    else
-        pkill -f "python.*app.py" 2>/dev/null && echo "✓ Process killed" || echo "• No process found (skip)"
-    fi
+    echo "→ Stopping WSL background process..."
+    stop_checkout_app
 
 else
     if systemctl --user list-unit-files 2>/dev/null | grep -q "$SERVICE_NAME"; then

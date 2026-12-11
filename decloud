@@ -3,7 +3,7 @@
 # Usage: ./decloud start|stop|restart|qr|status
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$APP_DIR"
+cd "$APP_DIR" || exit 1
 
 PORT=${DECLOUD_PORT:-8899}
 TUNNEL_LOG="$APP_DIR/tunnel.log"
@@ -49,14 +49,14 @@ get_tunnel_url() {
 }
 
 start_app() {
-    if [ -f "$APP_PID_FILE" ] && kill -0 $(cat "$APP_PID_FILE") 2>/dev/null; then
-        echo "App already running (PID: $(cat $APP_PID_FILE))"
+    if [ -f "$APP_PID_FILE" ] && kill -0 "$(cat "$APP_PID_FILE")" 2>/dev/null; then
+        echo "App already running (PID: $(cat "$APP_PID_FILE"))"
         return 0
     fi
     # Already served by systemd/launchd/WSL nohup? Don't start a second copy
     # (it would crash-loop on the busy port forever).
-    if curl -s http://localhost:$PORT/ > /dev/null 2>&1; then
-        echo "✓ App already running at http://localhost:$PORT"
+    if curl -s "http://localhost:${PORT}/" > /dev/null 2>&1; then
+        echo "✓ App already running at http://localhost:${PORT}"
         return 0
     fi
     echo "Starting DeCloud app on port $PORT..."
@@ -64,6 +64,9 @@ start_app() {
     # it right back on the new code — one-click updates work even when
     # systemd/launchd/scheduled-task aren't the thing managing it.
     umask 077   # app.log / tunnel.log hold request paths and tailnet IPs: owner only
+    # DECLOUD_DIR is exported by env for the child shell. The single quotes keep
+    # this shell from expanding it (and from expanding the loop) before exec.
+    # shellcheck disable=SC2016
     setsid env DECLOUD_DIR="$APP_DIR" nohup sh -c '
         cd "$DECLOUD_DIR" || exit 1
         . ./.venv/bin/activate 2>/dev/null || true
@@ -75,8 +78,8 @@ start_app() {
     echo $! > "$APP_PID_FILE"
     disown
     sleep 2
-    if curl -s http://localhost:$PORT/ > /dev/null 2>&1; then
-        echo "✓ App running at http://localhost:$PORT"
+    if curl -s "http://localhost:${PORT}/" > /dev/null 2>&1; then
+        echo "✓ App running at http://localhost:${PORT}"
     else
         echo "✗ App failed to start — check app.log"
         return 1
@@ -145,7 +148,7 @@ stop_tunnel() {
     fi
 
     if [ -f "$TUNNEL_PID_FILE" ]; then
-        kill $(cat "$TUNNEL_PID_FILE") 2>/dev/null || true
+        kill "$(cat "$TUNNEL_PID_FILE")" 2>/dev/null || true
         rm -f "$TUNNEL_PID_FILE"
     fi
     rm -f "$TUNNEL_URL_FILE"  # Clear cached URL
@@ -197,9 +200,9 @@ status() {
     echo "══════════════"
     
     # App status
-    if [ -f "$APP_PID_FILE" ] && kill -0 $(cat "$APP_PID_FILE") 2>/dev/null; then
-        echo "App:     ✓ running (PID: $(cat $APP_PID_FILE))"
-    elif curl -s "http://localhost:$PORT/" > /dev/null 2>&1; then
+    if [ -f "$APP_PID_FILE" ] && kill -0 "$(cat "$APP_PID_FILE")" 2>/dev/null; then
+        echo "App:     ✓ running (PID: $(cat "$APP_PID_FILE"))"
+    elif curl -s "http://localhost:${PORT}/" > /dev/null 2>&1; then
         echo "App:     ✓ responding on port $PORT"
     else
         echo "App:     ✗ not running"
@@ -214,8 +217,8 @@ status() {
     fi
     
     # Port check
-    if curl -s http://localhost:$PORT/ > /dev/null 2>&1; then
-        echo "Local:   ✓ http://localhost:$PORT"
+    if curl -s "http://localhost:${PORT}/" > /dev/null 2>&1; then
+        echo "Local:   ✓ http://localhost:${PORT}"
     else
         echo "Local:   ✗ port $PORT not responding"
     fi
