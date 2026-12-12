@@ -1,5 +1,6 @@
 """Host and node installer entry points must be explicit and non-destructive."""
 from pathlib import Path
+import os
 import subprocess
 import sys
 
@@ -12,8 +13,12 @@ INSTALLER = Path(__file__).resolve().parents[1] / 'install.sh'
 
 
 def run_installer(*args):
+    env = os.environ.copy()
+    # Keep the mode checks offline even if the caller opted into the install count.
+    env.pop('DECLOUD_INSTALL_PING', None)
+    env.pop('DECLOUD_INSTALL_PING_URL', None)
     return subprocess.run(['bash', str(INSTALLER), *args], stdin=subprocess.DEVNULL,
-                          capture_output=True, text=True, timeout=5)
+                          capture_output=True, text=True, timeout=5, env=env)
 
 
 def test_help_describes_host_and_node():

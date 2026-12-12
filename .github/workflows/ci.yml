@@ -23,7 +23,9 @@ jobs:
         run: python scripts/check_version.py
 
       - name: JS syntax check
-        run: git ls-files 'static/js/*.js' static/sw.js | xargs -n1 node --check
+        run: |
+          git ls-files 'static/js/*.js' static/sw.js workers/install-counter/src/index.js | xargs -n1 node --check
+          node --test workers/install-counter/test.mjs
 
       - name: pyflakes (undefined names only)
         run: |
@@ -33,16 +35,16 @@ jobs:
           if [ -n "$bad" ]; then echo "$bad"; exit 1; fi
 
       # Distro shellcheck (no extra action to pin). Covers the installer,
-      # uninstaller, and the decloud wrapper.
+      # uninstaller, the decloud wrapper, and the install-count helper.
       - name: shellcheck
         run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck
-          shellcheck install.sh uninstall.sh decloud tests/test_python_version.sh
+          shellcheck install.sh uninstall.sh decloud tests/test_python_version.sh scripts/install_count.sh
 
       - name: Installer syntax and version compare
         run: |
-          bash -n install.sh uninstall.sh decloud
+          bash -n install.sh uninstall.sh decloud scripts/install_count.sh
           bash tests/test_python_version.sh
 
   test:
@@ -61,6 +63,10 @@ jobs:
           cache: pip
 
       # piper-tts / faster-whisper are optional + lazily imported; tests don't need them
+      - name: Install strace
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y strace
+
       - name: Install dependencies
         shell: bash
         run: |

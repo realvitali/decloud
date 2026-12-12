@@ -26,6 +26,12 @@ if ($currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administ
     exit 1
 }
 
+. (Join-Path $AppDir "scripts\install_count.ps1")
+$script:DecloudInstallCountStatus = "fail"
+$script:DecloudInstallCountChoice = $false
+try {
+$script:DecloudInstallCountChoice = Get-DecloudInstallCountChoice
+
 # ─── 1. Locate Python ─────────────────────────────────────────
 $Python = $null
 foreach ($candidate in @('py', 'python', 'python3')) {
@@ -120,3 +126,7 @@ Write-Host "     (Funnel is public: anyone can reach the login, and the"
 Write-Host "      passcode is all that protects this machine.)"
 Write-Host ""
 Write-Host "Management: .\decloud.ps1 start|stop|status|restart" -ForegroundColor Cyan
+$script:DecloudInstallCountStatus = "success"
+} finally {
+    Send-DecloudInstallCount -AppDir $AppDir -Status $script:DecloudInstallCountStatus -Choice $script:DecloudInstallCountChoice
+}
