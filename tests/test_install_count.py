@@ -2,7 +2,6 @@
 import getpass
 import json
 import os
-import pty
 import select
 import shutil
 import socket
@@ -10,6 +9,11 @@ import subprocess
 import sys
 import threading
 import time
+
+try:
+    import pty
+except ImportError:
+    pty = None  # Windows has no termios. The bash cases skip there.
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -67,51 +71,62 @@ def run_bash(script, env, timeout=10, stdin=""):
 
 
 def run_pty(script, env, answer=None, timeout=5):
-    master, slave = pty.openpty()
-    proc = subprocess.Popen(
-        ["bash", "-c", script],
-        stdin=slave,
-        stdout=slave,
-        stderr=slave,
-        env=env,
-        cwd=ROOT,
-        close_fds=True,
-    )
-    os.close(slave)
-    os.set_blocking(master, False)
+    # pty.fork() makes the child the session leader of the slave. A Popen on a
+    # raw pty can stop with SIGTTOU once it has printed, which looks like a hang.
+    if pty is None:
+        pytest.skip("pty is not available")
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.chdir(ROOT)
+            os.execvpe("bash", ["bash", "-c", script], env)
+        finally:
+            os._exit(127)
+    os.set_blocking(fd, False)
     buf = b""
     sent = answer is None
     deadline = time.time() + timeout
+    status = None
     try:
-        while time.time() < deadline and proc.poll() is None:
-            readable, _, _ = select.select([master], [], [], 0.2)
-            if master not in readable:
-                continue
+        while time.time() < deadline:
             try:
-                chunk = os.read(master, 4096)
+                wpid, status = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                wpid = pid
+            readable, _, _ = select.select([fd], [], [], 0.2)
+            if fd in readable:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    chunk = b""
+                if chunk:
+                    buf += chunk
+                    if not sent and b"[y/N]" in buf:
+                        os.write(fd, answer)
+                        sent = True
+            if wpid:
+                break
+        else:
+            try:
+                os.kill(pid, 9)
             except OSError:
-                break
-            if not chunk:
-                break
-            buf += chunk
-            if not sent and b"[y/N]" in buf:
-                os.write(master, answer)
-                sent = True
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=2)
+                pass
+            os.waitpid(pid, 0)
             raise AssertionError("prompt hung:\n" + buf.decode("utf-8", "replace"))
         while True:
             try:
-                chunk = os.read(master, 4096)
+                chunk = os.read(fd, 4096)
             except OSError:
                 break
             if not chunk:
                 break
             buf += chunk
+        if status is None:
+            _, status = os.waitpid(pid, 0)
+        code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1
     finally:
-        os.close(master)
-    return proc.returncode, buf.decode("utf-8", "replace")
+        os.close(fd)
+    return code, buf.decode("utf-8", "replace")
 
 
 class _Handler(BaseHTTPRequestHandler):
