@@ -7,6 +7,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -638,10 +639,40 @@ def _powershell():
     return shutil.which("pwsh")
 
 
-def test_powershell_counter_parses_and_respects_the_switch():
+def run_powershell(script, env, timeout=30):
+    # Windows PowerShell 5.1 re-parses -Command with its own quoting rules, so a
+    # multiline script on the command line is not the script we wrote. -File
+    # reads the script from disk. Bypass is required for a temp file.
     exe = _powershell()
     if not exe:
         pytest.skip("powershell is not installed")
+    handle = tempfile.NamedTemporaryFile(
+        "w", suffix=".ps1", delete=False, encoding="utf-8-sig",
+    )
+    path = handle.name
+    try:
+        handle.write("trap { Write-Output $_; exit 1 }\n")
+        handle.write(script)
+        if not script.endswith("\n"):
+            handle.write("\n")
+        handle.write("exit 0\n")
+        handle.close()
+        return subprocess.run(
+            [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    finally:
+        if not handle.closed:
+            handle.close()
+        if os.path.exists(path):
+            os.remove(path)
+
+
+def test_powershell_counter_parses_and_respects_the_switch():
     script = r"""
 $ErrorActionPreference = 'Stop'
 $errors = $null
@@ -687,22 +718,12 @@ if ($onWindows) {
     env = os.environ.copy()
     env["COUNT_PS1"] = str(ROOT / "scripts" / "install_count.ps1")
     env["APP_DIR"] = str(ROOT)
-    result = subprocess.run(
-        [exe, "-NoProfile", "-NonInteractive", "-Command", script],
-        cwd=ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    result = run_powershell(script, env)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="the Windows payload is sent only on Windows")
 def test_powershell_posts_exact_payload_on_windows():
-    exe = _powershell()
-    if not exe:
-        pytest.skip("powershell is not installed")
     script = r"""
 $ErrorActionPreference = 'Stop'
 . $env:COUNT_PS1
@@ -723,13 +744,9 @@ $expected = '{"os":"windows","arch":"' + $arch + '","version":"0.6.1","status":"
 if ($global:DecloudCountBody -ne $expected) { throw "body was $($global:DecloudCountBody)" }
 """
     env = os.environ.copy()
+    # The payload script dot-sources $env:COUNT_PS1. Leaving it unset makes
+    # Windows PowerShell fail with "expression after '.' ... was not valid".
+    env["COUNT_PS1"] = str(ROOT / "scripts" / "install_count.ps1")
     env["APP_DIR"] = str(ROOT)
-    result = subprocess.run(
-        [exe, "-NoProfile", "-NonInteractive", "-Command", script],
-        cwd=ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    result = run_powershell(script, env)
     assert result.returncode == 0, result.stdout + result.stderr
