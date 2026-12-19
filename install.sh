@@ -96,6 +96,8 @@ stop_checkout_app() {
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVICE_NAME="decloud"
+# shellcheck source=scripts/install_count.sh
+. "$APP_DIR/scripts/install_count.sh"
 
 # A node runs the lightweight Lab agent; it does not install the dashboard.
 INSTALL_MODE=""
@@ -132,6 +134,8 @@ if [ -z "$INSTALL_MODE" ] && [ -t 0 ]; then
     esac
 fi
 INSTALL_MODE=${INSTALL_MODE:-host}
+# Ask once. The EXIT trap reports success or fail when this process ends.
+install_count_begin
 if [ "$INSTALL_MODE" = node ]; then
     if [ "$(uname -s)" != Linux ]; then
         echo "Node installation currently requires Linux and a user systemd service." >&2
@@ -153,7 +157,10 @@ if [ "$INSTALL_MODE" = node ]; then
     echo "Setting up the private Tailscale Lab node. This reports device statistics; it does not yet run jobs for the host."
     python3 -m venv "$APP_DIR/.node-venv"
     "$APP_DIR/.node-venv/bin/python" -m pip install 'psutil==7.2.2' 'cryptography==50.0.0'
-    exec "$APP_DIR/.node-venv/bin/python" "$APP_DIR/lab_report.py" --install-service --tailnet
+    # Do not exec. The EXIT trap has to run after the node setup returns.
+    "$APP_DIR/.node-venv/bin/python" "$APP_DIR/lab_report.py" --install-service --tailnet
+    INSTALL_COUNT_STATUS=success
+    exit 0
 fi
 
 # ─── Detect OS ──────────────────────────────────────────────────
@@ -604,3 +611,5 @@ fi
 echo ""
 echo "Uninstall: ./uninstall.sh"
 echo "Edit settings: nano ${APP_DIR}/.env"
+# Host install reached the end. Earlier exits stay status=fail.
+INSTALL_COUNT_STATUS=success

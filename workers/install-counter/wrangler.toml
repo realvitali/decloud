@@ -1,0 +1,21 @@
+# Template only. Nothing in this repository deploys this Worker.
+# Replace the placeholder ids, then deploy by hand. See README.md.
+name = "decloud-install-counter"
+main = "src/index.js"
+compatibility_date = "2026-12-12"
+
+# Workers Logs and traces stay off. Those products keep request metadata,
+# which this counter must not retain. Leave them disabled.
+[observability]
+enabled = false
+
+[observability.logs]
+enabled = false
+
+[observability.traces]
+enabled = false
+
+[[kv_namespaces]]
+binding = "INSTALL_COUNTS"
+id = "00000000-0000-0000-0000-000000000000"
+preview_id = "00000000-0000-0000-0000-000000000000"

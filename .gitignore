@@ -25,6 +25,8 @@ __pycache__/
 
 # IDE
 .vscode/
+# Wrangler local state. The install counter is not deployed from this repo.
+workers/install-counter/.wrangler/
 .idea/
 *.swp
 *.swo

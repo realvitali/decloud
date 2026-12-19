@@ -54,6 +54,9 @@ The installer:
 5. Starts private Tailscale Serve access for devices on your tailnet
 6. Prints the URL + QR code for your phone
 
+The installer asks once whether to send an anonymous install count.
+The default is no. See [Privacy](#privacy).
+
 ### Access from anywhere
 
 DeCloud uses **Tailscale Serve** for private remote access:
@@ -237,14 +240,46 @@ never break your machine:
   including over tunnels.
 - **Security headers** — CSP, X-Frame-Options, nosniff, Referrer-Policy,
   and no-store caching on API responses.
-- **Local-only usage stats** — the Usage screen logs activity to a local
-  JSON file; nothing is tracked externally, nothing leaves your machine.
+- **Local usage stats.** The Usage screen writes activity to a JSON file
+  on this computer. The optional install count is separate and off by
+  default. See [Privacy](#privacy).
 
 See [docs/security/SECURITY_AUDIT.md](docs/security/SECURITY_AUDIT.md) for the full audit and its
 accepted limitations.
 
 Found a vulnerability? Report it privately — see [SECURITY.md](SECURITY.md).
 Please don't open a public issue.
+
+## Privacy
+
+The Usage screen stores activity in a JSON file on this computer.
+
+The installer can send an optional install count. It is off unless you opt in.
+
+An interactive install asks once:
+
+```text
+Send an anonymous install count (os, arch, version, status)? [y/N]
+```
+
+Enter means no. If stdin is not a terminal, the answer is no and the script does not prompt. `CI=true` and `GITHUB_ACTIONS=true` also skip the prompt, so an automated run does not wait.
+
+`DECLOUD_INSTALL_PING=1` opts in without a prompt. `DECLOUD_INSTALL_PING=0` opts out. Any other value opts out.
+
+The count is one HTTP POST when the installer exits. The JSON body has exactly these fields:
+
+| Field | Value |
+|---|---|
+| `os` | `linux`, `macos`, `wsl`, or `windows` |
+| `arch` | CPU architecture, such as `x86_64` or `aarch64` |
+| `version` | DeCloud version from `routes/version.py`, such as `0.6.1` |
+| `status` | `success` or `fail` |
+
+That is the whole body. It has no IP address, machine id, user id, hostname, filesystem path, or error text. If a field is missing or outside that set, the installer sends nothing.
+
+`DECLOUD_INSTALL_PING_URL` is the endpoint. It is unset in this repository. When it is unset or empty, the installer makes no request, including after you opt in. A failed or slow request does not change the install result. The client stops after 3 seconds. If `curl` is not installed (or `Invoke-WebRequest` fails on Windows), the count is skipped.
+
+`workers/install-counter/` is a Worker you can deploy yourself later. It stores aggregate totals for those four fields. It does not log request headers, IP addresses, hostnames, or ids. This repository does not deploy it. Cloudflare still terminates the connection if you point the URL at a Worker; the Worker code does not copy that metadata into storage. Workers Logs and traces are left off for that reason.
 
 ## Testing
 
